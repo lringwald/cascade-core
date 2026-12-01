@@ -20,6 +20,13 @@ require(progress)
 #' @param xmat_proj_full Optional `data.table` of dynamic projected explanatory variables over time.
 #' @param betas_full Optional `data.table` of transition coefficients matching `xmat`.
 #' @param exo_priors_all Optional `data.table` of exogenous spatial priors (e.g., policy constraints).
+#' @param predict_model Optional `transition_utility_adapter`: a list with a function
+#'   `utilities(from_class, ns, to_class, timestep, areas)` returning log-utilities in the
+#'   from-class gauge (rows = `ns`, columns = `to_class`). The adapter resolves its own
+#'   parameters per unit (e.g. from a group key it carries per unit), so it replaces
+#'   `xmat_full` / `betas_full` entirely: passing both stops, and the region-matching of
+#'   betas (`.resolve_region_betas()`) is never used on this path. It is handed to
+#'   [downscale()] and on to `solve_biascorr_lu()` for every region, period and from-class.
 #' @param region_cols Character vector specifying the spatial region grouping columns.
 #' @param scen_cols Character string specifying the scenario column.
 #' @param time_col Character string specifying the timestep column.
@@ -244,6 +251,7 @@ execute_luc_downscaling <- function(
   xmat_proj_full = NULL,
   betas_full = NULL,
   exo_priors_all = NULL,
+  predict_model = NULL,
   region_cols = "Ns_reg",
   scen_cols = "scenario",
   time_col = "times",
@@ -276,6 +284,16 @@ execute_luc_downscaling <- function(
   # ("drop"); after solving, no disallowed pair may hold area. NULL: no check.
   on_disallowed <- match.arg(on_disallowed)
   disallowed_tr <- normalize_allowed_transitions(allowed_transitions)
+  # Prior source: linear betas (xmat_full %*% betas_full) OR a transition-utility adapter, never
+  # both. With an adapter, parameters are resolved per unit inside it, so the betas' region
+  # matching (.resolve_region_betas, including its "apply every beta everywhere" fallback) is
+  # unreachable: the betas branch of the region loop is not entered at all.
+  if (!is.null(predict_model)) {
+    if (!inherits(predict_model, "transition_utility_adapter") || !is.function(predict_model$utilities))
+      stop("execute_luc_downscaling: predict_model must be a transition_utility_adapter with a utilities() function")
+    if (!is.null(betas_full) || !is.null(xmat_full) || !is.null(xmat_proj_full))
+      stop("execute_luc_downscaling: pass either predict_model or xmat_full/betas_full, not both")
+  }
   # Ensure inputs are data.tables
   if (!is.data.table(targets)) setDT(targets)
   if (!is.data.table(start_map)) setDT(start_map)
@@ -572,7 +590,15 @@ for (iter in seq_len(nrow(ds_grid))) {
   restrict_region <- restrict_region[, .(value = suppressWarnings(max(value, na.rm = TRUE))), by = by_cols]
   
   # 3.3.5 Prepare xmat and betas for Region
-  if (!is.null(xmat_split) && !is.null(betas_full)) {
+  if (!is.null(predict_model)) {
+    # Adapter path: no xmat, no betas, no region matching. Every transition has a model
+    # utility, so exogenous priors are blended at weight 0.5 (as for pairs with betas below).
+    xmat_region <- NULL
+    xmat_proj_region <- NULL
+    betas_region <- NULL
+    xmat_coltype <- NULL
+    if (nrow(priors_region) > 0) priors_region[, weight := 0.5]
+  } else if (!is.null(xmat_split) && !is.null(betas_full)) {
     # Subset xmat to only the 'ns' (spatial IDs) present in the current region
     xmat_region <- xmat_split[[as.character(temp_Ns)]]
     # --- DYNAMIC TYPE ASSIGNMENT (as data.table) ---
@@ -817,6 +843,7 @@ for (iter in seq_len(nrow(ds_grid))) {
     xmat_dyn_fun = xmat_share_to,
     #xmat_proj    = xmat_proj_region,
     betas = if (is.null(betas_region) || nrow(betas_region) == 0) NULL else betas_region,
+    predict_model = predict_model,
     options       = downscale_control(
       mode = if (exists("DOWNSCALE_MODE")) DOWNSCALE_MODE else "exact",
       track_performance = TRUE,
