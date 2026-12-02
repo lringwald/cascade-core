@@ -27,6 +27,9 @@ require(progress)
 #'   `xmat_full` / `betas_full` entirely: passing both stops, and the region-matching of
 #'   betas (`.resolve_region_betas()`) is never used on this path. It is handed to
 #'   [downscale()] and on to `solve_biascorr_lu()` for every region, period and from-class.
+#'   An adapter may carry `flat_regions` (region IDs, as in `region_cols`) it has no model for:
+#'   those regions are solved without MNL priors (flat; exogenous priors alone, as when no
+#'   prior model is given) and the adapter is not called there.
 #' @param region_cols Character vector specifying the spatial region grouping columns.
 #' @param scen_cols Character string specifying the scenario column.
 #' @param time_col Character string specifying the timestep column.
@@ -590,7 +593,13 @@ for (iter in seq_len(nrow(ds_grid))) {
   restrict_region <- restrict_region[, .(value = suppressWarnings(max(value, na.rm = TRUE))), by = by_cols]
   
   # 3.3.5 Prepare xmat and betas for Region
-  if (!is.null(predict_model)) {
+  # A region the adapter declares it has no model for is solved flat: no adapter, no betas.
+  region_predict_model <- predict_model
+  if (!is.null(predict_model) && as.character(temp_Ns) %in% as.character(predict_model$flat_regions)) {
+    region_predict_model <- NULL
+    cli_alert_warning("Region {temp_Ns}: no MNL model utility (adapter flat_regions); downscaled without MNL priors")
+  }
+  if (!is.null(region_predict_model)) {
     # Adapter path: no xmat, no betas, no region matching. Every transition has a model
     # utility, so exogenous priors are blended at weight 0.5 (as for pairs with betas below).
     xmat_region <- NULL
@@ -843,7 +852,7 @@ for (iter in seq_len(nrow(ds_grid))) {
     xmat_dyn_fun = xmat_share_to,
     #xmat_proj    = xmat_proj_region,
     betas = if (is.null(betas_region) || nrow(betas_region) == 0) NULL else betas_region,
-    predict_model = predict_model,
+    predict_model = region_predict_model,
     options       = downscale_control(
       mode = if (exists("DOWNSCALE_MODE")) DOWNSCALE_MODE else "exact",
       track_performance = TRUE,
