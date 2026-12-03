@@ -19,6 +19,10 @@ require(progress)
 #' @param xmat_full Optional `data.table` of static spatially explicit explanatory variables.
 #' @param xmat_proj_full Optional `data.table` of dynamic projected explanatory variables over time.
 #' @param betas_full Optional `data.table` of transition coefficients matching `xmat`.
+#' @param seed Master seed: each region x scenario chunk draws from its own seed derived from it and the chunk's identity
+#'   (prior jitter, optimizer restart noise), so results do not depend on the order or set of chunks run.
+#' @param exo_prior_weight Weight of a prior (`priors`, `exo_priors_all`) where a transition also has a model utility:
+#'   combined utility = (1 - w) * U_mnl + w * U_prior. Default 0.5.
 #' @param exo_priors_all Optional `data.table` of exogenous spatial priors (e.g., policy constraints):
 #'   `ns`, `value`, and optionally `from_class`, `to_class`, `times`. A missing or empty source
 #'   class, destination class or period applies the prior to all of them (`__NA_LU__`,
@@ -283,8 +287,23 @@ execute_luc_downscaling <- function(
   base_year = NULL,
   write_static_regions = TRUE,
   allowed_transitions = NULL,
-  on_disallowed = c("stop", "drop")
+  on_disallowed = c("stop", "drop"),
+  seed = 1L,
+  exo_prior_weight = 0.5
 ) {
+  # exo_prior_weight: where a transition has both a model (MNL) utility and a prior from `priors` / `exo_priors_all`,
+  # the combined utility is (1 - w) * U_mnl + w * U_prior (combine_utilities); transitions with a prior only keep
+  # weight 1. Default 0.5 (the value used before it became an argument).
+  if (!is.numeric(exo_prior_weight) || length(exo_prior_weight) != 1L || exo_prior_weight < 0 || exo_prior_weight > 1)
+    stop("execute_luc_downscaling: exo_prior_weight must be one number in [0, 1]", call. = FALSE)
+  # seed: master seed. Each region x scenario chunk draws from its own seed, derived from the master seed and
+  # the chunk's identity (.chunk_seed), so results do not depend on the order or set of chunks run; the
+  # caller's random-number state is restored on exit. Random draws in a chunk: the prior jitter and the
+  # optimizer's restart noise.
+  if (exists(".Random.seed", envir = globalenv())) {
+    .old_seed <- get(".Random.seed", envir = globalenv())
+    on.exit(assign(".Random.seed", .old_seed, envir = globalenv()), add = TRUE)
+  }
   # allowed_transitions: optional table (from_class, to_class, allowed) of the
   # allowed-transition matrix (normalize_allowed_transitions()). Targets for
   # disallowed pairs stop the run (on_disallowed = "stop") or are dropped and logged
@@ -493,6 +512,7 @@ unlink(c(files$luc_output, files$lu_output))
 for (iter in seq_len(nrow(ds_grid))) {
   temp_Ns   <- ds_grid[iter, .REGION_ID.]
   temp_scen <- ds_grid[iter, .SCEN_ID.]
+  set.seed(.chunk_seed(seed, paste(temp_Ns, temp_scen, sep = "|")))
   
   cli_alert_info("Processing Scenario: {temp_scen} | Region: {temp_Ns}")
   
@@ -607,12 +627,12 @@ for (iter in seq_len(nrow(ds_grid))) {
   }
   if (!is.null(region_predict_model)) {
     # Adapter path: no xmat, no betas, no region matching. Every transition has a model
-    # utility, so exogenous priors are blended at weight 0.5 (as for pairs with betas below).
+    # utility, so exogenous priors are blended at weight exo_prior_weight (as for pairs with betas below).
     xmat_region <- NULL
     xmat_proj_region <- NULL
     betas_region <- NULL
     xmat_coltype <- NULL
-    if (nrow(priors_region) > 0) priors_region[, weight := 0.5]
+    if (nrow(priors_region) > 0) priors_region[, weight := exo_prior_weight]   # every to-class has a model utility here
   } else if (!is.null(xmat_split) && !is.null(betas_full)) {
     # Subset xmat to only the 'ns' (spatial IDs) present in the current region
     xmat_region <- xmat_split[[as.character(temp_Ns)]]
@@ -824,20 +844,20 @@ for (iter in seq_len(nrow(ds_grid))) {
       if ("from_class" %in% names(betas_region)) {
         beta_avail <- unique(betas_region[, .(from_class, to_class)])
         beta_avail[, has_beta := TRUE]
-        priors_region[beta_avail, on = .(from_class, to_class), weight := 0.5]
+        priors_region[beta_avail, on = .(from_class, to_class), weight := exo_prior_weight]
         
         to_class_with_betas <- unique(betas_region$to_class)
-        priors_region[from_class == "__NA_LU__" & to_class %in% to_class_with_betas, weight := 0.5]
+        priors_region[from_class == "__NA_LU__" & to_class %in% to_class_with_betas, weight := exo_prior_weight]
         
         from_class_with_betas <- unique(betas_region$from_class)
-        priors_region[to_class == "__NA_LU__" & from_class %in% from_class_with_betas, weight := 0.5]
+        priors_region[to_class == "__NA_LU__" & from_class %in% from_class_with_betas, weight := exo_prior_weight]
       } else {
         beta_avail <- unique(betas_region[, .(to_class)])
         beta_avail[, has_beta := TRUE]
-        priors_region[beta_avail, on = .(to_class), weight := 0.5]
+        priors_region[beta_avail, on = .(to_class), weight := exo_prior_weight]
         
         to_class_with_betas <- unique(betas_region$to_class)
-        priors_region[from_class == "__NA_LU__" & to_class %in% to_class_with_betas, weight := 0.5]
+        priors_region[from_class == "__NA_LU__" & to_class %in% to_class_with_betas, weight := exo_prior_weight]
       }
     }
   } else {

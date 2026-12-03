@@ -773,3 +773,13 @@ err_check_inputs_pop <- function(targets, xmat, betas, xmat_coltypes,
     if (nrow(xmat_proj) != (length(unique(xmat_proj$ks)) * length(unique(xmat_proj$ns)) * length(unique(xmat_proj$times)))) stop(paste0(err.txt, "Incomplete xmat_proj"))
   }
 }
+
+#' Seed of one chunk (e.g. region x scenario) from the master seed and the chunk's identity: independent of
+#' the order and the set of chunks run.
+#' @keywords internal
+#' @noRd
+.chunk_seed <- function(master, key) {
+  b <- as.numeric(utf8ToInt(as.character(key)))
+  h <- sum(b * seq_along(b) * 131) %% 2147483647
+  as.integer((as.numeric(master) * 1000003 + h) %% 2147483647)
+}
